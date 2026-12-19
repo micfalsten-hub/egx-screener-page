@@ -879,6 +879,7 @@ def render_html(path, rows, fetched_at, data_date, counts):
     sec_opts = "".join('<option value="%s">%s</option>' % (html_esc(s), html_esc(s)) for s in sectors)
     h = ['<!DOCTYPE html><html dir="rtl" lang="ar"><head><meta charset="utf-8">',
          '<meta name="viewport" content="width=device-width,initial-scale=1">',
+         '<link rel="icon" href="data:,">',
          '<meta name="description" content="فلتر الأسهم المصرية: كل أسهم البورصة المصرية في جدول واحد مع الحالة ونطاق ٥٢ أسبوع. أداة بحث، مش توصية استثمارية.">',
          '<title>فلتر الأسهم المصرية — كل السوق + الحالة</title><style>' + CSS + '</style></head><body><div class="wrap">',
          '<h1>فلتر الأسهم المصرية — كل السوق + الحالة</h1>',
