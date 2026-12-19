@@ -1,0 +1,89 @@
+name: Update screener page
+
+# The Egyptian Exchange closes at 14:30 Cairo and the data source lags about
+# 15 minutes, so the page is rebuilt at 15:30 Cairo, Sunday to Thursday.
+# 13:30 UTC = 15:30 Cairo in winter, 16:30 Cairo while Egypt is on DST.
+on:
+  schedule:
+    - cron: "30 13 * * 0-4"
+  workflow_dispatch: {}   # manual run: rebuild from live data, no freshness check
+
+permissions:
+  contents: write         # needed to commit the regenerated page
+
+concurrency:
+  group: update-screener-page
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      TZ: Africa/Cairo
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Fails loudly (non-zero exit, no file written) if the fetch fails, if the
+      # source returns too few stocks, or if the data is not from today's close.
+      # Exit code 5 means "today's close is not published yet", which happens if the
+      # source lags after the close, so it waits 10 minutes and tries again.
+      - name: Rebuild index.html
+        run: |
+          set -euo pipefail
+          today="$(date +%F)"
+          echo "Cairo date: $today"
+          args=(--out index.html --min-rows 200 --retries 4 --timeout 40)
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            args+=(--expect-date "$today")
+          fi
+          for attempt in 1 2 3; do
+            set +e
+            python egx_screen.py "${args[@]}"
+            rc=$?
+            set -e
+            if [ "$rc" -eq 0 ]; then
+              echo "page built on attempt $attempt"
+              exit 0
+            fi
+            if [ "$rc" -eq 5 ] && [ "$attempt" -lt 3 ]; then
+              echo "today's close is not in the data yet (attempt $attempt), waiting 10 minutes"
+              sleep 600
+              continue
+            fi
+            echo "build failed with exit code $rc, no page written"
+            exit "$rc"
+          done
+
+      - name: Check the page before committing it
+        run: |
+          set -euo pipefail
+          test -s index.html
+          size=$(wc -c < index.html)
+          echo "index.html is $size bytes"
+          test "$size" -gt 300000
+          grep -q 'id="tb"' index.html
+          grep -q 'const D = \[' index.html
+          rows=$(grep -o '"sc": {"p":' index.html | wc -l)   # one per stock row
+          echo "rows embedded in the page: $rows"
+          test "$rows" -ge 200
+
+      - name: Commit and push if the page changed
+        run: |
+          set -euo pipefail
+          git config user.name "egx-screener-bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add index.html
+          if git diff --staged --quiet; then
+            echo "index.html is unchanged, nothing to commit."
+            exit 0
+          fi
+          git commit -m "Update screener page for $(date +%F) Cairo close"
+          git push
