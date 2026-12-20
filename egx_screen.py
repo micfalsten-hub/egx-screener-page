@@ -554,6 +554,12 @@ td.sym{text-align:right;white-space:nowrap}
 .hintline{background:#141c2e;border:1px solid #2a3a5c;border-radius:8px;padding:8px 10px;font-size:12px;color:#c3d0e4;margin-top:10px}
 td.sym{position:sticky;right:0;background:#141a28;z-index:1}
 tbody tr:hover td.sym{background:#182033}
+.btn-live{background:#12402a;border-color:#2f7d4f;color:#5ee39b;font-weight:700}
+.btn-live:hover{background:#175134}
+.btn-live:disabled{opacity:.6;cursor:default}
+.live{font-size:12px;color:#93a1b8;flex:1 1 320px;min-width:240px}
+.live.ok{color:#5ee39b}
+.live.err{color:#ff8a8a}
 @media(max-width:820px){td.sym{max-width:120px}}
 @media(max-width:820px){.nm{max-width:130px}.wrap{padding:14px 8px 50px}}
 """
@@ -562,8 +568,8 @@ const QT = __QT__;
 const SL = __SL__;
 const MK = __MK__;
 const BM = __BM__;
-const D = __DATA__;
-const META = __META__;
+let D = __DATA__;
+let META = __META__;
 const STL = __STL__;
 const SMK = __SMK__;
 const RULE = __RULE__;
@@ -794,6 +800,405 @@ document.querySelectorAll('thead th.sortable').forEach(function(th){
 });
 syncCards();
 render();
+
+/* ==================== التحديث من المصدر في المتصفح ====================
+   نفس حساب الأداة بالظبط، بس في المتصفح. المصدر بيقبل طلب من أصل تاني
+   (CORS) بشرط إن نوع المحتوى text/plain — بنفس الشكل اللي الأداة بتبعته.
+*/
+const SCAN_URL = 'https://scanner.tradingview.com/egypt/scan';
+const RAW_COLS = ["name", "description", "close", "change", "Perf.1M", "Perf.3M",
+  "volume", "average_volume_10d_calc", "relative_volume_10d_calc", "sector",
+  "market_cap_basic", "price_earnings_ttm", "earnings_per_share_diluted_ttm",
+  "net_income_ttm", "total_revenue_ttm", "earnings_per_share_diluted_yoy_growth_ttm",
+  "net_income_yoy_growth_ttm", "total_revenue_yoy_growth_ttm", "net_income_fq",
+  "total_revenue_fq", "earnings_per_share_diluted_fq", "net_income_yoy_growth_fq",
+  "total_revenue_yoy_growth_fq", "earnings_per_share_diluted_yoy_growth_fq",
+  "return_on_equity", "price_book_ratio", "currency", "update_time",
+  "price_52_week_high", "price_52_week_low", "SMA20", "High.5D"];
+const K_DROP_3M = -20.0, K_NEAR_LOW = 1.10, K_NEW_LOW = 1.001,
+      K_MIN_TURNOVER = 20000000, K_VOL_HOT = 1.0,
+      K_LIQ_HIGH = 10000000, K_LIQ_LOW = 2000000, K_REL_HOT = 1.0;
+const K_MIXED = {Finance: 1, Miscellaneous: 1};
+const K_MIN_ROWS = 200;
+let REFRESHING = false;
+
+function nNum(v) {
+  if (v === null || v === undefined || v === '') return null;
+  var f = Number(v);
+  return isFinite(f) ? f : null;
+}
+function medOf(a) {
+  var v = a.filter(function (x) { return x !== null; });
+  if (!v.length) return null;
+  v = v.slice().sort(function (x, y) { return x - y; });
+  var m = Math.floor(v.length / 2);
+  return (v.length % 2) ? v[m] : (v[m - 1] + v[m]) / 2;
+}
+function egpJ(v) {
+  if (v === null) return '—';
+  if (Math.abs(v) >= 1e9) return (v / 1e9).toFixed(1) + ' مليار';
+  return (v / 1e6).toFixed(1) + ' مليون';
+}
+
+function jq1(rec) {
+  var desc = String(rec.description || '').trim(), sec = String(rec.sector || '').trim();
+  var ni = nNum(rec.net_income_ttm), period = 'آخر ١٢ شهر';
+  if (ni === null) { ni = nNum(rec.net_income_fq); period = 'آخر ربع'; }
+  var rev = nNum(rec.total_revenue_ttm), about = [];
+  if (desc) about.push('وصف المصدر: ' + desc + '.');
+  if (sec) about.push('القطاع عند المصدر: ' + sec + '.');
+  var at = about.join(' ');
+  if (ni === null) return {s: 'unknown', b: 'data',
+    x: ('المصدر مش ناشر صافي ربح للسهم ده، فمش عارفين الشركة بتكسب ولا بتخسر. ' + at).trim()};
+  if (ni > 0) {
+    var extra = (rev !== null) ? ('، وإيرادات آخر ١٢ شهر ' + egpJ(rev) + ' جنيه.') : '.';
+    return {s: 'pass', b: 'data',
+      x: ('بتكسب: صافي ربح ' + period + ' ' + egpJ(ni) + ' جنيه' + extra + ' ' + at).trim()};
+  }
+  return {s: 'fail', b: 'data',
+    x: ('بتخسر: صافي ربح ' + period + ' ' + egpJ(ni) + ' جنيه. ' + at).trim()};
+}
+
+function jq2(rec) {
+  var eq = nNum(rec.earnings_per_share_diluted_yoy_growth_fq), nq = nNum(rec.net_income_yoy_growth_fq);
+  var basis = 'ربع سنة (آخر ربع مقابل نفس الربع السنة اللي فاتت)';
+  if (eq === null || nq === null) {
+    var e2 = nNum(rec.earnings_per_share_diluted_yoy_growth_ttm), n2 = nNum(rec.net_income_yoy_growth_ttm);
+    if (e2 !== null && n2 !== null) {
+      eq = e2; nq = n2; basis = 'آخر ١٢ شهر (المصدر مش ناشر أرقام فصلية للسهم ده)';
+    }
+  }
+  if (eq === null || nq === null) {
+    var miss = [];
+    if (eq === null) miss.push('نمو ربح السهم');
+    if (nq === null) miss.push('نمو صافي الربح');
+    return {s: 'unknown', b: 'data', x: 'المصدر مش ناشر ' + miss.join(' و') + '، فمفيش مقارنة.'};
+  }
+  var txt = 'نمو ربح السهم ' + pctRaw(eq) + ' وصافي الربح ' + pctRaw(nq) + ' — الأساس: ' + basis + '.';
+  if ((eq > 0) !== (nq > 0)) return {s: 'fail', b: 'weak',
+    x: txt + ' إشارتين متضادتين: غالبًا عدد الأسهم اتغير (إصدار أو دمج أو تجزئة)، فالمقارنة مش على أساس واحد.'};
+  if (Math.abs(eq - nq) > 20) return {s: 'unknown', b: 'weak',
+    x: txt + ' الفرق بين الرقمين أكبر من ٢٠ نقطة: عدد الأسهم اتحرك، فالأرقام على أساسين مختلفين.'};
+  if (eq > 0 && nq > 0) return {s: 'pass', b: 'data', x: txt + ' الاتنين طالعين.'};
+  return {s: 'fail', b: 'data', x: txt + ' الاتنين نازلين.'};
+}
+
+function jq3(rec, uni) {
+  var pe = nNum(rec.price_earnings_ttm);
+  if (pe === null || pe <= 0) return {s: 'unknown', b: 'data',
+    x: 'المصدر مش ناشر مكرر ربحية صالح للسهم ده (غالبًا لأن الشركة خسرانة).'};
+  var sec = String(rec.sector || '').trim();
+  if (K_MIXED[sec]) return {s: 'unknown', b: 'weak',
+    x: 'القطاع عند المصدر اسمه "' + sec + '" وهو قطاع مختلط (بنوك + عقارات + هولدنج)، ' +
+       'فوسيطه مش مقارنة عادلة. مكرر الربحية ' + pe.toFixed(1) + '.'};
+  var same = [];
+  for (var k in uni) {
+    if ((String(uni[k].sector || '')) === sec) {
+      var v = nNum(uni[k].price_earnings_ttm);
+      if (v !== null && v > 0) same.push(v);
+    }
+  }
+  if (same.length >= 3) {
+    var m = medOf(same), label = 'وسيط قطاع ' + sec + ' (' + same.length + ' شركات)';
+    var head = 'مكرر الربحية ' + pe.toFixed(1) + ' مقابل ' + label + ' = ' + m.toFixed(1) + '. ';
+    if (pe <= m) return {s: 'pass', b: 'data', x: head + 'أرخص من القطاع.'};
+    return {s: 'fail', b: 'data', x: head + 'أغلى من القطاع.'};
+  }
+  return {s: 'unknown', b: 'weak',
+    x: 'قطاع "' + (sec || 'غير محدد') + '" فيه ' + same.length +
+       ' شركة بمكرر ربحية، مش كفاية لحساب وسيط. مكرر السهم ' + pe.toFixed(1) + '.'};
+}
+
+function jq4(rec) {
+  var m1 = nNum(rec['Perf.1M']), rv = nNum(rec.relative_volume_10d_calc), ch = nNum(rec.change);
+  var bits = [];
+  if (m1 !== null) bits.push('السعر في الشهر ' + pctRaw(m1));
+  if (ch !== null) bits.push('النهاردة ' + pctRaw(ch));
+  if (rv !== null) bits.push('حجم التداول ' + rv.toFixed(2) + ' مرة متوسط آخر ١٠ أيام');
+  var facts = bits.length ? ('الأرقام: ' + bits.join(' · ') + '.') : 'مفيش بيانات حركة للسهم ده.';
+  if (m1 === null) return {s: 'unknown', b: 'data', x: 'مفيش بيانات تغير سعر للسهم ده. ' + facts};
+  if (m1 > 0 && (rv === null || rv >= K_REL_HOT)) return {s: 'pass', b: 'data',
+    x: 'فيه حركة شراء: السعر طالع ' + pctRaw(m1) + ' في الشهر وحجم التداول مش ضعيف. ' + facts};
+  if (m1 <= -3) return {s: 'fail', b: 'data',
+    x: 'السعر نازل ' + pctRaw(m1) + ' في الشهر، فمفيش سبب ظاهر للدخول دلوقتي. ' + facts};
+  return {s: 'unknown', b: 'data',
+    x: 'السعر شبه واقف في الشهر (' + pctRaw(m1) + ') ومفيش حجم تداول غير عادي، فمفيش سبب واضح. ' + facts};
+}
+
+function jq5(rec, close) {
+  var vol = nNum(rec.volume), liq = (close && vol) ? (close * vol) : null;
+  if (liq === null) return {s: 'unknown', b: 'data',
+    x: 'المصدر مش ناشر كمية تداول، فمش عارفين السهم سهل الخروج منه ولا لأ.'};
+  var auto = 'قيمة التداول اليومية ' + egpJ(liq) + ' جنيه.';
+  if (liq >= K_LIQ_HIGH) return {s: 'pass', b: 'data',
+    x: 'السهم سهل الخروج منه — ' + auto + ' يعني فيه مشترين كفاية لو حبيت تبيع.'};
+  if (liq < K_LIQ_LOW) return {s: 'fail', b: 'data',
+    x: 'السيولة ضعيفة — ' + auto + ' يعني لو حبيت تبيع ممكن تستنى أو تبيع بسعر أقل.'};
+  return {s: 'unknown', b: 'data', x: 'السيولة في النص — ' + auto + ' مش واضح إن الخروج سهل ولا صعب.'};
+}
+
+function jClassify(rec, q2, q3, close, liq) {
+  var lo = nNum(rec.price_52_week_low), m3 = nNum(rec['Perf.3M']),
+      sma = nNum(rec.SMA20), h5 = nNum(rec['High.5D']),
+      av = nNum(rec.average_volume_10d_calc), vol = nNum(rec.volume),
+      rv = nNum(rec.relative_volume_10d_calc);
+  var drop_ok = (m3 === null) ? null : (m3 <= K_DROP_3M);
+  var near_ok = (close === null || !lo || lo <= 0) ? null : (close <= lo * K_NEAR_LOW);
+  var liq_ok = (liq === null) ? null : (liq >= K_MIN_TURNOVER);
+  var q2s = q2.s, q3s = q3.s;
+  var q2_ok = q2s === 'pass' ? true : (q2s === 'fail' ? false : null);
+  var q3_ok = q3s === 'pass' ? true : (q3s === 'fail' ? false : null);
+
+  var above20 = (sma === null || close === null) ? null : (close > sma);
+  var above5 = (h5 === null || close === null) ? null : (close > h5);
+  var price_turn = (above20 === null && above5 === null) ? null : (!!above20 || !!above5);
+  var vol_hot;
+  if (rv !== null) vol_hot = rv > K_VOL_HOT;
+  else if (vol !== null && av !== null) vol_hot = vol > av;
+  else vol_hot = null;
+  var turn;
+  if (price_turn === false) turn = false;
+  else if (price_turn === true && vol_hot === true) turn = true;
+  else if (price_turn === true && vol_hot === false) turn = false;
+  else turn = null;
+
+  var c3, c4, c5, c6;
+  if (m3 === null) c3 = {t: 'نزل ٢٠٪ أو أكتر في ٣ شهور', s: 'unknown', v: 'مفيش بيانات تغير ٣ شهور.'};
+  else c3 = {t: 'نزل ٢٠٪ أو أكتر في ٣ شهور', s: drop_ok ? 'pass' : 'fail',
+             v: 'التغير في ٣ شهور ' + pctRaw(m3) + ' — الشرط ٢٠٪- أو أقل.'};
+  if (close === null || !lo) c4 = {t: 'جوه ١٠٪ من أدنى سعر في ٥٢ أسبوع', s: 'unknown', v: 'مفيش سعر أو مفيش أدنى ٥٢ أسبوع.'};
+  else c4 = {t: 'جوه ١٠٪ من أدنى سعر في ٥٢ أسبوع', s: near_ok ? 'pass' : 'fail',
+             v: 'السعر ' + close.toFixed(2) + ' وأدنى ٥٢ أسبوع ' + lo.toFixed(2) + ' → ' +
+                pctRaw((close / lo - 1) * 100) + ' فوق الأدنى (الشرط +10% أو أقل).'};
+  if (liq === null) c5 = {t: 'تداول يومي ٢٠ مليون جنيه أو أكتر', s: 'unknown', v: 'مفيش كمية تداول.'};
+  else c5 = {t: 'تداول يومي ٢٠ مليون جنيه أو أكتر', s: liq_ok ? 'pass' : 'fail',
+             v: 'قيمة التداول ' + egpJ(liq) + ' جنيه (السعر × الكمية).'};
+  var tbits = [];
+  if (sma !== null) tbits.push('متوسط ٢٠ يوم ' + sma.toFixed(2));
+  if (h5 !== null) tbits.push('أعلى هاي آخر ٥ جلسات ' + h5.toFixed(2));
+  if (rv !== null) tbits.push('الحجم ' + rv.toFixed(2) + ' مرة متوسط ١٠ أيام');
+  else if (vol !== null && av !== null) tbits.push('الحجم ' + vol.toFixed(0) + ' مقابل متوسط ١٠ أيام ' + av.toFixed(0));
+  c6 = {t: 'التقاطع — السهم بدأ يلف', s: turn ? 'pass' : (turn === null ? 'unknown' : 'fail'),
+        v: (close !== null ? ('السعر ' + close.toFixed(2) + ' · ') : '') + tbits.join(' · ') +
+           '. الشرط: فوق المتوسط أو فوق أعلى ٥ جلسات، والحجم فوق المتوسط.'};
+
+  var conds = [
+    {t: 'س٢ أخضر — الأرقام بتحسن', s: (q2s === 'pass' || q2s === 'fail') ? q2s : 'unknown', v: q2.x},
+    {t: 'س٣ أخضر — أرخص من وسيط القطاع', s: (q3s === 'pass' || q3s === 'fail') ? q3s : 'unknown', v: q3.x},
+    c3, c4, c5, c6];
+
+  var gate = !!(drop_ok && near_ok && liq_ok), k, why;
+  if (close === null) { k = 'unknown'; why = 'مش معروف: مفيش سعر للسهم في المصدر.'; }
+  else if (drop_ok === null) { k = 'unknown'; why = 'مش معروف: مفيش تغير ٣ شهور.'; }
+  else if (!drop_ok) { k = 'out'; why = 'مش في الشرط: نزل ' + pctRaw(m3) + ' في ٣ شهور بس (المطلوب ٢٠٪- أو أقل).'; }
+  else if (near_ok === null) { k = 'unknown'; why = 'مش معروف: مفيش أدنى ٥٢ أسبوع.'; }
+  else if (!near_ok) { k = 'out'; why = 'مش في الشرط: بعيد عن أدنى ٥٢ أسبوع بـ ' + pctRaw((close / lo - 1) * 100) + ' (المطلوب جوه ١٠٪).'; }
+  else if (liq_ok === null) { k = 'unknown'; why = 'مش معروف: مفيش كمية تداول.'; }
+  else if (!liq_ok) { k = 'out'; why = 'مش في الشرط: تداول ' + egpJ(liq) + ' جنيه بس (المطلوب ٢٠ مليون).'; }
+  else if (q2_ok === null) { k = 'unknown'; why = 'مش معروف: س٢ مش معروف — مفيش أرقام فصلية كفاية.'; }
+  else if (q3_ok === null) { k = 'unknown'; why = 'مش معروف: س٣ مش معروف — مفيش مكرر ربحية أو مفيش وسيط قطاع.'; }
+  else if (!q2_ok) { k = 'out'; why = 'مش في الشرط: س٢ أحمر — الأرباح مش بتتحسن.'; }
+  else if (!q3_ok) { k = 'out'; why = 'مش في الشرط: س٣ أحمر — أغلى من وسيط القطاع.'; }
+  else if (close !== null && lo && close <= lo * K_NEW_LOW) { k = 'falling'; why = 'لسه نازل: كسر حزام الأدنى (السعر عند أدنى ٥٢ أسبوع) ومفيش تقاطع.'; }
+  else if (turn === null) { k = 'unknown'; why = 'مش معروف: مفيش متوسط ٢٠ يوم أو حجم للمقارنة.'; }
+  else if (turn) { k = 'ready'; why = 'جاهز: الخمس شروط الآلية اتحققت والتقاطع اتأكد — فوق المتوسط أو فوق أعلى ٥ جلسات، والحجم فوق متوسط ١٠ أيام.'; }
+  else if (price_turn === false) { k = 'falling'; why = 'لسه نازل: تحت متوسط ٢٠ يوم وتحت أعلى هاي ٥ جلسات — الترند لسه نازل.'; }
+  else { k = 'candidate'; why = 'مرشح: الشروط الخمسة اتحققت والسعر بدأ يلف، بس الحجم مش فوق متوسط ١٠ أيام فالتقاطع لسه مش مؤكد.'; }
+
+  return {k: k, why: why, c: conds, gate: gate};
+}
+
+function jAnalyse(sym, rec, uni) {
+  rec = rec || {};
+  var close = nNum(rec.close);
+  var qs = [jq1(rec), jq2(rec), jq3(rec, uni), jq4(rec), jq5(rec, close)];
+  var vol0 = nNum(rec.volume), liq0 = (close && vol0) ? (close * vol0) : null;
+  var hi52 = nNum(rec.price_52_week_high), lo52 = nNum(rec.price_52_week_low);
+  var stt = jClassify(rec, qs[1], qs[2], close, liq0);
+  var sc = {p: 0, f: 0, u: 0};
+  qs.forEach(function (q) { if (q.s === 'pass') sc.p++; else if (q.s === 'fail') sc.f++; else sc.u++; });
+  return {
+    s: sym, n: String(rec.description || '').trim(), sec: String(rec.sector || '').trim(),
+    c: close, ch: nNum(rec.change), m1: nNum(rec['Perf.1M']), m3: nNum(rec['Perf.3M']),
+    eq: nNum(rec.earnings_per_share_diluted_yoy_growth_fq),
+    nq: nNum(rec.net_income_yoy_growth_fq), ni: nNum(rec.net_income_ttm),
+    rev: nNum(rec.total_revenue_ttm), pe: nNum(rec.price_earnings_ttm),
+    rv: nNum(rec.relative_volume_10d_calc), liq: liq0, mc: nNum(rec.market_cap_basic),
+    q: qs, sc: sc, hi: hi52, lo: lo52,
+    frh: (close && hi52 && hi52 > 0) ? ((close / hi52 - 1) * 100) : null,
+    frl: (close && lo52 && lo52 > 0) ? ((close / lo52 - 1) * 100) : null,
+    sma: nNum(rec.SMA20), h5: nNum(rec['High.5D']), av: nNum(rec.average_volume_10d_calc),
+    st: stt.k, stt: stt
+  };
+}
+
+function parseScan(j) {
+  var uni = {}, data = (j && j.data) || [];
+  for (var i = 0; i < data.length; i++) {
+    var it = data[i];
+    var sym = String(it.s).split(':').pop().trim().toUpperCase();
+    var rec = {};
+    for (var c = 0; c < RAW_COLS.length; c++) rec[RAW_COLS[c]] = it.d[c];
+    uni[sym] = rec;
+  }
+  return uni;
+}
+
+function analyseUniverse(uni) {
+  var out = [];
+  Object.keys(uni).sort().forEach(function (sym) { out.push(jAnalyse(sym, uni[sym], uni)); });
+  return out;
+}
+
+function uniDataDate(uni) {
+  var mx = 0;
+  for (var k in uni) { var t = nNum(uni[k].update_time); if (t && t > mx) mx = t; }
+  if (!mx) return '';
+  var d = new Date(mx * 1000);
+  var days = ['الأحد', 'الاثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت'];
+  var p = function (x) { return (x < 10 ? '0' : '') + x; };
+  return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' (' + days[d.getDay()] + ')';
+}
+
+function uniLastTime(uni) {
+  var mx = 0;
+  for (var k in uni) { var t = nNum(uni[k].update_time); if (t && t > mx) mx = t; }
+  if (!mx) return '';
+  var d = new Date(mx * 1000);
+  var p = function (x) { return (x < 10 ? '0' : '') + x; };
+  return p(d.getHours()) + ':' + p(d.getMinutes());
+}
+
+/* ---------- إعادة بناء الصفحة بعد التحديث ---------- */
+function rcardHTML(r, note, near) {
+  var bits = [];
+  if (r.c !== null) bits.push('<span>سعر <bdi>' + r.c.toFixed(2) + '</bdi></span>');
+  if (r.frh !== null) bits.push('<span>من أعلى ٥٢ <bdi>' + pctRaw(r.frh) + '</bdi></span>');
+  if (r.frl !== null) bits.push('<span>من أدنى ٥٢ <bdi>' + pctRaw(r.frl) + '</bdi></span>');
+  if (r.liq !== null) bits.push('<span>تداول <bdi>' + egpJ(r.liq) + '</bdi></span>');
+  var k = r.st;
+  var out = ['<div class="rcard' + (near ? ' near' : '') + '">',
+    '<div class="rh"><span class="rs">' + esc(r.s) + '</span><span class="chip st-' + k + '">' +
+      (SMK[k] || '') + ' ' + esc(STL[k] || k) + '</span></div>',
+    '<div class="rn" title="' + esc(r.n) + '">' + esc(r.n || '') + '</div>',
+    '<div class="rf">' + bits.join('') + '</div>',
+    '<div class="ra"><a class="tvbtn" href="https://www.tradingview.com/chart/?symbol=EGX%3A' + r.s +
+      '" target="_blank" rel="noopener noreferrer" title="شارت ' + esc(r.s) + ' على TradingView">TV ↗</a></div>'];
+  if (note) out.push('<div class="cv" style="margin-top:6px">' + esc(note) + '</div>');
+  out.push('</div>');
+  return out.join('');
+}
+
+function readyBoxHTML(rows, dataDate) {
+  var ready = rows.filter(function (r) { return r.st === 'ready'; });
+  ready.sort(function (a, b) { return ((b.liq || 0) - (a.liq || 0)) || String(a.s).localeCompare(String(b.s)); });
+  var h = ['<h2 id="ready">جاهز النهاردة — الشروط الستة كاملة</h2>'];
+  if (ready.length) {
+    h.push('<div class="readylist">');
+    ready.slice(0, 12).forEach(function (r) { h.push(rcardHTML(r)); });
+    h.push('</div>');
+    if (ready.length > 12) h.push('<div class="sub">وفيه ' + (ready.length - 12) +
+      ' سهم كمان بنفس الحالة — استخدم فلتر الحالة فوق.</div>');
+  } else {
+    var near = rows.filter(function (r) { return r.stt && r.stt.gate && r.st !== 'ready'; });
+    near.sort(function (a, b) {
+      return ((SRANK[b.st] || 0) - (SRANK[a.st] || 0)) || ((b.liq || 0) - (a.liq || 0));
+    });
+    h.push('<div class="banner b-info"><b>مفيش سهم كامل النهاردة.</b> مفيش سهم عدّى الشروط الستة كلها ' +
+      'على بيانات آخر تحديث ' + esc(dataDate) + '. دي أقرب الأسماء اللي عدّت بوابات السعر والسيولة ' +
+      'وواقفة على شرط أو اتنين:</div>');
+    if (near.length) {
+      h.push('<div class="readylist">');
+      near.slice(0, 6).forEach(function (r) { h.push(rcardHTML(r, r.stt.why, true)); });
+      h.push('</div>');
+    } else {
+      h.push('<div class="banner b-quiet">ولا فيه سهم عدّى بوابات السعر والسيولة في البيانات دي.</div>');
+    }
+  }
+  return h.join('');
+}
+
+function setLive(msg, cls) {
+  var e = document.getElementById('livestat');
+  if (!e) return;
+  e.textContent = msg;
+  e.className = 'live' + (cls ? ' ' + cls : '');
+}
+
+function renderAll() {
+  var dl = document.getElementById('dlab'), dd = document.getElementById('ddate'),
+      df = document.getElementById('dfetch');
+  if (dl) dl.textContent = 'بيانات محدّثة من المصدر:';
+  if (dd) dd.textContent = META.dataDate;
+  if (df) { var d = new Date(), p = function (x) { return (x < 10 ? '0' : '') + x; };
+    df.textContent = d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' +
+                     p(d.getHours()) + ':' + p(d.getMinutes()); }
+  var c = {ready: 0, candidate: 0, falling: 0, unknown: 0, out: 0};
+  D.forEach(function (r) { c[r.st] = (c[r.st] || 0) + 1; });
+  Object.keys(c).forEach(function (k) {
+    var e = document.getElementById('cnt-' + k);
+    if (e) e.textContent = c[k];
+  });
+  var t = document.getElementById('total');
+  if (t) t.textContent = D.length;
+  var sel = document.getElementById('sec');
+  if (sel) {
+    var cur = sel.value, secs = {};
+    D.forEach(function (r) { if (r.sec) secs[r.sec] = 1; });
+    var list = Object.keys(secs).sort();
+    sel.innerHTML = '<option value="">كل القطاعات</option>' + list.map(function (s) {
+      return '<option value="' + esc(s) + '">' + esc(s) + '</option>';
+    }).join('');
+    sel.value = list.indexOf(cur) >= 0 ? cur : '';
+    sector = sel.value;
+  }
+  var rb = document.getElementById('readybox');
+  if (rb) rb.innerHTML = readyBoxHTML(D, META.dataDate);
+  syncCards();
+  render();
+}
+
+async function refreshNow() {
+  if (REFRESHING) return;
+  REFRESHING = true;
+  var btn = document.getElementById('refresh');
+  var label = btn ? btn.textContent : '';
+  if (btn) { btn.disabled = true; btn.textContent = 'بيحدّث…'; }
+  setLive('بجيب الأسعار من المصدر…', '');
+  try {
+    var payload = {filter: [{left: 'type', operation: 'equal', right: 'stock'}],
+                   options: {lang: 'en'}, markets: ['egypt'], columns: RAW_COLS,
+                   sort: {sortBy: 'name', sortOrder: 'asc'}, range: [0, 1000]};
+    var resp = await fetch(SCAN_URL, {
+      method: 'POST',
+      headers: {'Content-Type': 'text/plain;charset=UTF-8'},
+      body: JSON.stringify(payload),
+      cache: 'no-store'
+    });
+    if (!resp.ok) throw new Error('المصدر رد بـ HTTP ' + resp.status);
+    var uni = parseScan(await resp.json());
+    var n = Object.keys(uni).length;
+    if (n < K_MIN_ROWS) throw new Error('المصدر رجّع ' + n + ' سهم بس');
+    D = analyseUniverse(uni);
+    META.dataDate = uniDataDate(uni);
+    var secs = {};
+    D.forEach(function (r) { if (r.sec) secs[r.sec] = 1; });
+    META.sectors = Object.keys(secs).sort();
+    renderAll();
+    setLive('تم التحديث من المصدر · آخر صفقة في البيانات ' + uniLastTime(uni) + ' · ' + n + ' سهم', 'ok');
+  } catch (e) {
+    setLive('التحديث فشل: ' + ((e && e.message) ? e.message : e) + ' — اللي معروض من آخر تشغيل.', 'err');
+  } finally {
+    REFRESHING = false;
+    if (btn) { btn.disabled = false; btn.textContent = label; }
+  }
+}
+
+window.__egx = {parseScan: parseScan, analyseUniverse: analyseUniverse, refreshNow: refreshNow,
+                rows: function () { return D; }};
+var refreshBtn = document.getElementById('refresh');
+if (refreshBtn) refreshBtn.addEventListener('click', refreshNow);
+
 """
 
 
@@ -885,8 +1290,8 @@ def render_html(path, rows, fetched_at, data_date, counts):
          '<h1>فلتر الأسهم المصرية — كل السوق + الحالة</h1>',
          '<div class="sub">كل الأسهم المقيدة في البورصة المصرية · الخمس أسئلة · <b>الحالة (٦ شروط)</b> · '
          'نطاق ٥٢ أسبوع · زرار شارت لكل سهم · اضغط على أي عنوان عمود للترتيب<br>'
-         'آخر إغلاق في البيانات: <b dir="ltr" style="color:#e8edf5;font-size:15px">' + html_esc(data_date) + '</b> &nbsp;·&nbsp; '
-         'اتولّد <span dir="ltr">' + html_esc(fetched_at) + '</span><br>'
+         '<span id="dlab">آخر إغلاق في البيانات:</span> <b id="ddate" dir="ltr" style="color:#e8edf5;font-size:15px">' + html_esc(data_date) + '</b> &nbsp;·&nbsp; '
+         'اتولّد <span id="dfetch" dir="ltr">' + html_esc(fetched_at) + '</span><br>'
          'المصدر: TradingView (متأخر ١٥ دقيقة) &nbsp;·&nbsp; الأداة للبحث والمقارنة، مش توصية شراء أو بيع</div>']
 
     stc = {}
@@ -897,16 +1302,16 @@ def render_html(path, rows, fetched_at, data_date, counts):
     h.append('<div class="cards states">')
     for k in (ST_READY, ST_CAND, ST_FALL, ST_UNK2, ST_OUT):
         h.append('<div class="card" data-st="%s"><div class="k">%s %s</div>'
-                 '<div class="v s-%s">%d</div></div>'
-                 % (k, STATE_MARK[k], html_esc(STATE_LABEL[k]), k, stc.get(k, 0)))
+                 '<div class="v s-%s" id="cnt-%s">%d</div></div>'
+                 % (k, STATE_MARK[k], html_esc(STATE_LABEL[k]), k, k, stc.get(k, 0)))
     h.append('</div>')
     h.append('<div class="ruleq">%s</div>' % html_esc(RULE_TEXT))
-    h.append(ready_block(rows, data_date))
+    h.append('<div id="readybox">' + ready_block(rows, data_date) + '</div>')
 
     h.append('<div class="cards">'
              '<div class="card"><div class="k">أسهم في الجدول</div><div class="v" id="shown">0</div></div>'
              '<div class="card"><div class="k">عدّوا ٤ من ٥ أو أكتر</div><div class="v" id="strong">0</div></div>'
-             '<div class="card"><div class="k">كل الأسهم المسحوبة</div><div class="v">%d</div></div>'
+             '<div class="card"><div class="k">كل الأسهم المسحوبة</div><div class="v" id="total">%d</div></div>'
              '</div>' % counts["total"])
 
     h.append('<div class="legend"><b>معنى الألوان في الخمس أسئلة</b><div class="row">'
@@ -946,6 +1351,9 @@ def render_html(path, rows, fetched_at, data_date, counts):
              '<label title="التغير في ٣ شهور ٢٠٪- أو أقل، ونمو صافي الربح آخر ربع سنة على سنة موجب">'
              '<input type="checkbox" id="fi"> نزل ٢٠٪+ والأرباح بتتحسن</label>'
              '<button class="btn" id="reset">امسح الفلاتر والترتيب</button>'
+             '<button class="btn btn-live" type="button" id="refresh">⟳ تحديث الأسعار دلوقتي</button>'
+             '<span class="live" id="livestat">الأسعار اللي في الجدول من آخر تشغيل. '
+             'دوس «تحديث الأسعار دلوقتي» يجيب اللي في السوق حالًا من نفس المصدر.</span>'
              '</div>')
     h.append('<div class="ruleq"><b>فلتر «نزل ٢٠٪+ والأرباح بتتحسن» بيختار:</b> التغير في ٣ شهور '
              '<b>٢٠٪- أو أقل</b> <b>و</b> نمو صافي الربح في آخر ربع سنة على سنة <b>أكبر من صفر</b> '
@@ -993,6 +1401,9 @@ def render_html(path, rows, fetched_at, data_date, counts):
              'فالأداة بتستخدم أعلى هاي. ده أشد شوية من الشرط الأصلي — يعني ممكن تفوّت سهم لف فوق أعلى إغلاق '
              'بس لسه تحت أعلى هاي ٥ جلسات.</li>'
              '<li>زرار TV بيفتح <span dir="ltr">tradingview.com/chart/?symbol=EGX%3ACODE</span>.</li>'
+             '<li><b>زرار «تحديث الأسعار دلوقتي»</b> بيجيب الأسعار من نفس مصدر TradingView في المتصفح '
+             'على طول، من غير أي سيرفر ولا مفتاح. المصدر نفسه متأخر حوالي ١٥ دقيقة. لو الشبكة قطعت أو '
+             'المصدر اتغير، الجدول بيفضل زي ما هو وسبب الفشل بيظهر جانب الزرار.</li>'
              '<li><b>الأداة دي للبحث والمقارنة، مش توصية استثمارية</b>، ومش بتنفذ أي أوامر في أي وسيط.</li>'
              '<li dir="ltr" style="text-align:left">This page is generated automatically from TradingView data. '
              'It is not investment advice. Prices are delayed by about 15 minutes.</li>'

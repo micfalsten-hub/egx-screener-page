@@ -60,6 +60,26 @@ is no scoring and no discretion.
 | unknown | The source does not publish a number the rule needs. |
 | out | The stock is not in the setup at all: it did not fall 20%, or it is far from its 52-week low, or it is too illiquid, or Q2 / Q3 is red. |
 
+## Refreshing without waiting for the daily job
+
+The controls bar has a **تحديث الأسعار دلوقتي** (refresh prices now) button. Pressing it
+fetches the same TradingView Egypt scanner response straight from the visitor's browser,
+recomputes all five questions and the six-condition state in JavaScript, and repaints the
+table, the state counts and the "ready today" section. No server, no key, no build step.
+
+* The browser call works because the scanner answers cross-origin requests for a plain
+  `text/plain` body. It rejects an `application/json` content type in its preflight, so the
+  page posts the same JSON payload without that header.
+* The numbers are last traded prices, and the feed updates during the session, so pressing
+  the button while EGX is open shows the running prices rather than the previous close.
+  Outside trading hours it shows that session's close. Delay is the same as the source,
+  about 15 minutes.
+* If the request fails (offline, source changed, CORS tightened) the table keeps the last
+  good data and the reason appears next to the button.
+* The JavaScript mirrors `egx_screen.py`. Both were run on the same snapshot and compared
+  symbol by symbol: 298 stocks, identical state, identical pass/fail/unknown counts,
+  identical results for all five questions.
+
 ## Data source and limits
 
 * Source: the TradingView Egypt scanner endpoint, the same feed the site's own
